@@ -22,7 +22,9 @@ from rich.panel import Panel
 from .config import Config
 from .fetchers.weather import WeatherFetcher
 from .fetchers.polymarket import PolymarketClient
+from .fetchers.btc_price import BTCPriceFetcher
 from .analysis.arb_detector import ArbitrageDetector, Opportunity, ScanResult
+from .analysis.btc_detector import BTCMarketDetector
 from .executor.trader import Trader
 from .executor.paper import PaperWallet
 from .dashboard import start_dashboard
@@ -117,18 +119,26 @@ def format_report(result: ScanResult, trader_summary: Optional[str] = None) -> L
 
 def run_scan(config: Config, scan_once: bool = False, paper_wallet: Optional[PaperWallet] = None):
     weather = WeatherFetcher(base_url=config.open_meteo_base)
+    btc_price = BTCPriceFetcher()
     polymarket = PolymarketClient(
         clob_url=config.polymarket_clob_url,
         api_key=config.polymarket_api_key,
         api_secret=config.polymarket_api_secret,
         passphrase=config.polymarket_passphrase,
     )
-    detector = ArbitrageDetector(
+    weather_detector = ArbitrageDetector(
         weather_fetcher=weather,
         polymarket_client=polymarket,
         min_expected_value=config.min_expected_value,
         max_position_size=config.max_position_size_usdc,
         max_concurrent=config.max_concurrent_positions,
+        bankroll_usdc=config.bankroll_usdc,
+    )
+    btc_detector = BTCMarketDetector(
+        polymarket_client=polymarket,
+        btc_price_fetcher=btc_price,
+        min_expected_value=0.03,
+        max_position_size=min(config.max_position_size_usdc, 5.0),
         bankroll_usdc=config.bankroll_usdc,
     )
     trader = Trader(config)
@@ -137,33 +147,45 @@ def run_scan(config: Config, scan_once: bool = False, paper_wallet: Optional[Pap
     while True:
         iteration += 1
         console.clear()
-        console.print(f"[bold cyan]Polymarket Weather Arbitrage Bot — Iteration {iteration}[/]")
+        console.print(f"[bold cyan]Polymarket Arbitrage Bot — Iteration {iteration}[/]")
 
         if paper_wallet:
             console.print(f"[dim]Paper wallet: ${paper_wallet.balance:.2f} | "
                           f"PnL: {paper_wallet.total_pnl:+.2f} | "
                           f"Positions: {paper_wallet.open_count}[/]")
 
-        result = detector.scan()
+        all_opportunities = []
 
-        if result.weather_markets and not result.opportunities:
-            console.print(format_market_table(result.weather_markets[:10]))
+        weather_result = weather_detector.scan()
+        if weather_result.opportunities:
+            all_opportunities.extend(weather_result.opportunities)
+
+        btc_opps = btc_detector.scan()
+        if btc_opps:
+            console.print(f"[yellow]Found {len(btc_opps)} BTC 5-min opportunities[/]")
+            all_opportunities.extend(btc_opps)
+
+        if weather_result.weather_markets and not all_opportunities:
+            console.print(format_market_table(weather_result.weather_markets[:10]))
             console.print()
 
-        if result.opportunities:
-            console.print(format_opportunity_table(result.opportunities))
+        if all_opportunities:
+            console.print(format_opportunity_table(all_opportunities))
             console.print()
 
             if paper_wallet:
                 bought = 0
-                for opp in result.opportunities:
+                for opp in all_opportunities:
                     if paper_wallet.buy(opp):
                         bought += 1
-                console.print(f"[green]Paper bought {bought}/{len(result.opportunities)} positions[/]")
+                        console.print(f"[green]Paper bought: {opp.outcome_name} @ {opp.market_price} | size=${opp.position_size_usdc:.2f}[/]")
+                console.print(f"[green]Paper bought {bought}/{len(all_opportunities)} positions[/]")
             else:
-                trade_results = trader.execute_batch(result.opportunities)
+                trade_results = trader.execute_batch(all_opportunities)
                 successful = sum(1 for t in trade_results if t.success)
                 console.print(f"[green]Executed {successful}/{len(trade_results)} trades[/]")
+        else:
+            console.print(Panel("No opportunities found. Waiting for markets...", style="dim"))
 
         if paper_wallet:
             mode = "PAPER"
