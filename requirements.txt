@@ -1,0 +1,6 @@
+requests>=2.31.0
+pyyaml>=6.0
+numpy>=1.24.0
+rich>=13.7.0
+web3>=6.15.0
+python-dateutil>=2.9.0
